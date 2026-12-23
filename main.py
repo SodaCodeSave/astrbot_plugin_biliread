@@ -5,7 +5,7 @@ import random
 import hashlib
 import urllib.parse
 import aiohttp
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
@@ -19,6 +19,11 @@ from pydantic.dataclasses import dataclass
 
 # BVID 格式预编译正则：BV开头，后续为字母或数字
 BVID_PATTERN = re.compile(r"BV[a-zA-Z0-9]{10,12}")
+
+# 从链接、卡片或文本中提取视频标识的正则
+BILI_URL_BVID_PATTERN = re.compile(r"bilibili\.com/video/(BV[A-Za-z0-9]{10,12})", re.I)
+BILI_B23_PATTERN = re.compile(r"b23\.tv/([A-Za-z0-9]+)", re.I)
+BVID_TEXT_PATTERN = re.compile(r"(?<![A-Za-z0-9])BV[A-Za-z0-9]{10,12}")
 
 # 请求 B 站接口时使用的通用请求头
 BILI_USER_AGENT = (
@@ -95,6 +100,92 @@ async def resolve_b23(short_url: str) -> str:
     logger.info(f"解析视频链接成功：{short_url} -> {bvid}")
 
     return bvid
+
+
+def _iter_nested_strings(value, depth: int = 0):
+    """递归遍历卡片数据，产出其中所有字符串（含嵌套 JSON 字符串）"""
+    if depth > 8:
+        return
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                nested = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            else:
+                yield from _iter_nested_strings(nested, depth + 1)
+                return
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_nested_strings(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_nested_strings(item, depth + 1)
+
+
+def _find_bili_target(text: str) -> str:
+    """从单段文本中提取 BVID 或 b23 短链"""
+    decoded = urllib.parse.unquote(text)
+    match = BILI_URL_BVID_PATTERN.search(decoded)
+    if match:
+        return "BV" + match.group(1)[2:]
+    match = BILI_B23_PATTERN.search(decoded)
+    if match:
+        return "https://b23.tv/" + match.group(1)
+    match = BVID_TEXT_PATTERN.search(decoded)
+    if match:
+        return match.group(0)
+    return ""
+
+
+def _collect_card_payloads(event) -> List[Any]:
+    """收集消息中的 QQ 小程序卡片 / XML 卡片原始数据"""
+    payloads: List[Any] = []
+    message_obj = getattr(event, "message_obj", None)
+    components = getattr(message_obj, "message", None) or []
+    for component in components:
+        comp_type = str(getattr(component, "type", "")).lower()
+        if type(component).__name__.lower() == "json" or comp_type == "json":
+            data = getattr(component, "data", None)
+            if data is not None:
+                payloads.append(data)
+
+    raw_message = getattr(message_obj, "raw_message", None)
+    segments = None
+    if isinstance(raw_message, dict):
+        segments = raw_message.get("message")
+    else:
+        segments = getattr(raw_message, "message", None)
+    if isinstance(segments, list):
+        for segment in segments:
+            seg_type = None
+            data = None
+            if isinstance(segment, dict):
+                seg_type = segment.get("type")
+                data = segment.get("data")
+            else:
+                seg_type = getattr(segment, "type", None)
+                data = getattr(segment, "data", None)
+            if seg_type not in ("json", "xml"):
+                continue
+            if isinstance(data, dict):
+                data = data.get("data", data)
+            if data is not None:
+                payloads.append(data)
+    return payloads
+
+
+def extract_bili_target(event) -> str:
+    """从事件中提取 B 站视频标识：优先卡片，其次消息文本"""
+    for payload in _collect_card_payloads(event):
+        for text in _iter_nested_strings(payload):
+            target = _find_bili_target(text)
+            if target:
+                return target
+    message_str = getattr(event, "message_str", "") or ""
+    return _find_bili_target(message_str)
 
 
 @dataclass(config=dict(arbitrary_types_allowed=True))
@@ -288,25 +379,18 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
                 return sub
         return subtitles[0]
 
-    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        # 1. 防御性检查
-        config_err = self._check_config()
-        if config_err:
-            return config_err
-
-        bvid = kwargs.get("bvid", "").strip()
-
-        # 2. 格式校验
+    async def fetch_subtitle(self, bvid: str) -> Tuple[bool, str, str]:
+        """提取视频字幕文本，返回 (是否成功, 标题或错误信息, 字幕文本)"""
         if "b23" in bvid:
             bvid = await resolve_b23(bvid)
         elif not BVID_PATTERN.match(bvid):
             bvid = await resolve_b23("https://b23.tv/" + bvid)
 
         if bvid == "error":
-            return "解析b23.tv短链失败，请检查链接是否正确"
+            return False, "解析b23.tv短链失败，请检查链接是否正确", ""
 
         if not self.sessdata:
-            return "插件未配置 B 站 SESSDATA，无法获取字幕，请先在插件配置中填写登录 Cookie。"
+            return False, "插件未配置 B 站 SESSDATA，无法获取字幕，请先在插件配置中填写登录 Cookie。", ""
 
         logger.info(f"开始解析视频：{bvid}")
 
@@ -314,85 +398,91 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
             timeout = aiohttp.ClientTimeout(total=15)
 
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                # 3. 获取视频基础信息
                 info = await self._get_video_info(session, bvid)
                 title = info.get("title") or "未知标题"
 
-                # 4. 获取 CID
                 cid = info.get("cid")
                 if not cid:
                     pages = info.get("pages") or []
                     cid = pages[0].get("cid") if pages else None
                 if not cid:
-                    return f"视频《{title}》获取 CID 失败。"
+                    return False, f"视频《{title}》获取 CID 失败。", ""
 
-                # 5. 获取字幕元数据
                 subtitles = await self._get_subtitles(session, bvid, cid)
                 if not subtitles:
-                    return f"视频《{title}》暂无可用字幕，无法生成总结。"
+                    return False, f"视频《{title}》暂无可用字幕，无法生成总结。", ""
 
                 target_subtitle = self._pick_subtitle(subtitles)
                 subtitle_url = target_subtitle.get("subtitle_url", "")
                 if not subtitle_url:
-                    return "错误：字幕元数据中缺失 URL。"
+                    return False, "错误：字幕元数据中缺失 URL。", ""
 
-                # 6. 下载字幕内容
                 log_url = subtitle_url.split("?")[0]
                 logger.info(f"正在获取视频《{title}》字幕: {log_url}")
 
                 subtitle_json = await self._download_subtitle(session, subtitle_url)
 
-            # 7. 解析与截断
             body = subtitle_json.get("body", [])
             raw_text = "\n".join([item.get("content", "") for item in body])
 
-            # 长度控制：防止 LLM 上下文溢出
             if len(raw_text) > self.max_subtitle_length:
                 logger.info(f"字幕过长 ({len(raw_text)}字符)，已执行截断。")
                 raw_text = (
                     raw_text[: self.max_subtitle_length] + "\n...(后续内容已省略)"
                 )
 
-            subtitle_text = raw_text
+            if not raw_text:
+                return False, f"视频《{title}》字幕内容解析为空。", ""
 
-            if not subtitle_text:
-                return f"视频《{title}》字幕内容解析为空。"
-
-            # 8. 调用 LLM
-            prompt = (
-                f"视频标题：《{title}》\n"
-                f"字幕内容：\n{subtitle_text}\n\n"
-                f"请根据上述字幕内容总结视频的核心观点，保留关键信息。"
-            )
-
-            ai_resp = await self.ct.llm_generate(
-                chat_provider_id=self.llm_provider_id,
-                prompt=prompt,
-            )
-
-            return ai_resp
+            return True, title, raw_text
 
         except BiliApiError as e:
             logger.warning(f"获取视频 {bvid} 字幕失败：{e}")
-            return str(e)
+            return False, str(e), ""
         except aiohttp.ClientError as e:
             logger.error(f"网络请求异常: {e}")
-            return "网络请求异常，请稍后重试。"
+            return False, "网络请求异常，请稍后重试。", ""
         except KeyError as e:
             logger.error(f"数据解析异常，结构可能发生变更: {e}")
-            return "解析字幕数据时发生错误，可能是 API 结构变更。"
+            return False, "解析字幕数据时发生错误，可能是 API 结构变更。", ""
         except Exception as e:
-            # 捕获其他异常或未知异常
-            # 建议在日志中打印完整堆栈
             logger.exception(f"处理 BVID {bvid} 时发生未知错误")
-            return f"处理视频时发生内部错误: {str(e)}"
+            return False, f"处理视频时发生内部错误: {str(e)}", ""
+
+    async def read_video(self, bvid: str) -> str:
+        """获取字幕并调用配置的模型生成视频总结"""
+        config_err = self._check_config()
+        if config_err:
+            return config_err
+
+        ok, title, subtitle_text = await self.fetch_subtitle(bvid)
+        if not ok:
+            return title
+
+        prompt = (
+            f"视频标题：《{title}》\n"
+            f"字幕内容：\n{subtitle_text}\n\n"
+            f"请根据上述字幕内容总结视频的核心观点，保留关键信息。"
+        )
+        try:
+            return await self.ct.llm_generate(
+                chat_provider_id=self.llm_provider_id,
+                prompt=prompt,
+            )
+        except Exception as e:
+            logger.exception(f"调用模型总结视频《{title}》时失败")
+            return f"生成视频总结时发生错误: {str(e)}"
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        bvid = kwargs.get("bvid", "").strip()
+        return await self.read_video(bvid)
 
 
 @register(
     "astrbot_plugin_biliread",
     "SodaCode & CodeBuddy & GLM-5",
     "告别机械式的视频大纲复制，让你的 AstrBot 拥有真正“看懂” B 站视频的能力。",
-    "1.2.1",
+    "1.2.2",
 )
 class BiliRead(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -421,6 +511,11 @@ class BiliRead(Star):
         bili_jct = bilibili_cookie.get("bili_jct", bilibili_cookie.get("id", ""))
         llm_provider_id = plugin_config.get("llm_provider_id", "")
         max_len = plugin_config.get("max_subtitle_length", 4000)
+        read_mode = plugin_config.get("read_mode", "auto")
+        if read_mode not in ("auto", "tool", "hybrid"):
+            logger.warning(f"BiliRead: 未知的 read_mode={read_mode}，已回退为 auto。")
+            read_mode = "auto"
+        self.read_mode = read_mode
 
         # 3. 配置完整性校验日志
         if not sessdata:
@@ -440,16 +535,45 @@ class BiliRead(Star):
             llm_provider_id=llm_provider_id,
             max_subtitle_length=max_len,
         )
+        self.tool = tool
         self.context.add_llm_tools(tool)
 
     async def initialize(self):
         pass
 
-    # @filter.command("biliread")
-    # async def biliread(self, event: AstrMessageEvent):
-    #     yield event.plain_result(
-    #         "BiliRead 插件已就绪。请直接发送 BVID 或让 AI 调用工具。"
-    #     )
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def on_bilibili_message(self, event: AstrMessageEvent):
+        """自动识别消息中的 B 站链接或 QQ 小程序卡片并按模式处理"""
+        if self.read_mode == "tool":
+            return
+
+        target = extract_bili_target(event)
+        if not target:
+            return
+
+        logger.info(f"检测到 B 站视频标识：{target}（模式：{self.read_mode}）")
+
+        if self.read_mode == "hybrid":
+            ok, title, subtitle_text = await self.tool.fetch_subtitle(target)
+            if not ok:
+                yield event.plain_result(title)
+                event.stop_event()
+                return
+            user_text = (event.message_str or "").strip()
+            prompt = (
+                f"请阅读下面这个 B 站视频的字幕内容，并根据你的身份自然回复用户。\n"
+                f"视频标题：《{title}》\n"
+                f"字幕内容：\n{subtitle_text}"
+            )
+            if user_text:
+                prompt += f"\n\n用户的消息：{user_text}"
+            event.message_str = prompt
+            event.is_at_or_wake_command = True
+            return
+
+        result = await self.tool.read_video(target)
+        yield event.plain_result(result)
+        event.stop_event()
 
     async def terminate(self):
         pass

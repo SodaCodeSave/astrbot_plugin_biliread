@@ -5,6 +5,19 @@
         "type": "string",
         "_special": "select_provider"
     },
+    "read_mode": {
+        "description": "视频读取模式",
+        "hint": "自动提取：检测到B站链接、BV号或QQ小程序卡片时自动获取字幕并总结；工具调用：仅由AI按需调用工具；混合：自动提取字幕交给主模型回复，同时保留工具调用",
+        "type": "string",
+        "default": "auto",
+        "options": ["auto", "tool", "hybrid"],
+        "labels": ["自动提取", "工具调用", "混合"],
+        "subtitles": [
+            "检测到链接或卡片时自动提取字幕并生成总结",
+            "仅注册为AI工具，由AI按需调用",
+            "检测到链接或卡片时自动提取字幕交给主模型，同时保留工具"
+        ]
+    },
     "bilibili_cookie": {
         "description": "B站Cookie",
         "hint": "README有详细的获取教程，快去看看罢",

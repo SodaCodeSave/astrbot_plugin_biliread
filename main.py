@@ -1,6 +1,11 @@
 import re
+import json
+import time
+import random
+import hashlib
+import urllib.parse
 import aiohttp
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
@@ -8,7 +13,6 @@ from astrbot.api import logger, AstrBotConfig
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.astr_agent_context import AstrAgentContext
-from bilibili_api import video, Credential
 
 from pydantic import Field
 from pydantic.dataclasses import dataclass
@@ -16,19 +20,53 @@ from pydantic.dataclasses import dataclass
 # BVID 格式预编译正则：BV开头，后续为字母或数字
 BVID_PATTERN = re.compile(r"BV[a-zA-Z0-9]{10,12}")
 
+# 请求 B 站接口时使用的通用请求头
+BILI_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BILI_REFERER = "https://www.bilibili.com/"
+
+BILI_API_VIEW = "https://api.bilibili.com/x/web-interface/view"
+BILI_API_NAV = "https://api.bilibili.com/x/web-interface/nav"
+BILI_API_PLAYER = "https://api.bilibili.com/x/player/wbi/v2"
+
+# WBI 签名使用的字符重排顺序
+WBI_KEY_ORDER = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62,
+    11, 36, 20, 34, 44, 52,
+]
+
+DM_RAND_CHARS = "ABCDEFGHIJK"
+
+# 缓存的 WBI mixin key 及其日期
+_wbi_cache: Dict[str, str] = {"key": "", "date": ""}
+
+
+class BiliApiError(Exception):
+    """B 站接口请求失败，异常信息可直接展示给用户"""
+
 
 async def resolve_b23(short_url: str) -> str:
     """
     解析 b23.tv 短链，返回真实的长链接
     """
     timeout = aiohttp.ClientTimeout(total=10)
+    headers = {
+        "User-Agent": BILI_USER_AGENT,
+        "Referer": BILI_REFERER,
+    }
 
     if not short_url.startswith("http"):
         short_url = "https://" + short_url
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
         # 第一次请求
-        async with session.get(short_url, allow_redirects=False) as response:
+        async with session.get(
+            short_url, headers=headers, allow_redirects=False
+        ) as response:
             real_url = response.headers.get("Location", short_url)
 
         # 处理重定向
@@ -36,7 +74,9 @@ async def resolve_b23(short_url: str) -> str:
         for _ in range(max_redirects):
             if not real_url.startswith("http"):
                 break
-            async with session.get(real_url, allow_redirects=False) as response:
+            async with session.get(
+                real_url, headers=headers, allow_redirects=False
+            ) as response:
                 next_url = response.headers.get("Location")
                 if not next_url:
                     break
@@ -79,7 +119,7 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
     bili_jct: str = ""
     ct: Context = Field(default=None)
     llm_provider_id: str = ""
-    # 新增：字幕最大长度限制，防止上下文溢出
+    # 字幕最大长度限制，防止上下文溢出
     max_subtitle_length: int = 4000
 
     def _check_config(self) -> Optional[str]:
@@ -89,6 +129,164 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
         if not self.llm_provider_id:
             return "插件配置错误：未配置 llm_provider_id"
         return None
+
+    def _build_headers(self) -> Dict[str, str]:
+        """构造携带登录 Cookie 的请求头"""
+        headers = {
+            "User-Agent": BILI_USER_AGENT,
+            "Referer": BILI_REFERER,
+            "Origin": "https://www.bilibili.com",
+            "Accept": "application/json, text/plain, */*",
+        }
+        cookies = []
+        if self.sessdata:
+            sessdata = self.sessdata
+            # 浏览器复制的 SESSDATA 通常是已编码的，未编码时补一次编码
+            if "%" not in sessdata:
+                sessdata = urllib.parse.quote(sessdata)
+            cookies.append(f"SESSDATA={sessdata}")
+        if self.bili_jct:
+            cookies.append(f"bili_jct={self.bili_jct}")
+        if cookies:
+            headers["Cookie"] = "; ".join(cookies)
+        return headers
+
+    async def _request_json(
+        self, session: aiohttp.ClientSession, url: str, params: Optional[dict] = None
+    ) -> dict:
+        """发起 GET 请求并解析 JSON 响应"""
+        async with session.get(
+            url, params=params, headers=self._build_headers()
+        ) as resp:
+            text = await resp.text(errors="ignore")
+            if resp.status == 412:
+                raise BiliApiError(
+                    "B 站触发风控验证（HTTP 412），请稍后重试或更换网络环境。"
+                )
+            if resp.status != 200:
+                raise BiliApiError(f"B 站接口请求失败，HTTP 状态码: {resp.status}")
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                raise BiliApiError("B 站接口返回内容无法解析，可能触发了风控验证。")
+
+    async def _get_wbi_mixin_key(self, session: aiohttp.ClientSession) -> str:
+        """获取 WBI 签名所需的 mixin key，按天缓存"""
+        today = time.strftime("%Y-%m-%d")
+        if _wbi_cache["key"] and _wbi_cache["date"] == today:
+            return _wbi_cache["key"]
+
+        payload = await self._request_json(session, BILI_API_NAV)
+        data = payload.get("data") or {}
+        wbi_img = data.get("wbi_img") or {}
+        img_url = wbi_img.get("img_url", "")
+        sub_url = wbi_img.get("sub_url", "")
+        if not img_url or not sub_url:
+            raise BiliApiError(
+                f"获取 WBI 密钥失败：{payload.get('message') or '接口未返回 wbi_img'}"
+            )
+        if not data.get("isLogin"):
+            raise BiliApiError(
+                "B 站登录凭证无效或已过期（SESSDATA），请重新登录后更新 Cookie。"
+            )
+
+        raw_key = (
+            img_url.rsplit("/", 1)[-1].split(".")[0]
+            + sub_url.rsplit("/", 1)[-1].split(".")[0]
+        )
+        mixin_key = "".join(
+            raw_key[i] for i in WBI_KEY_ORDER if i < len(raw_key)
+        )[:32]
+
+        _wbi_cache["key"] = mixin_key
+        _wbi_cache["date"] = today
+        return mixin_key
+
+    def _encode_wbi(self, params: Dict[str, Any], mixin_key: str) -> Dict[str, Any]:
+        """为请求参数追加 wts 与 w_rid 签名"""
+        signed = {
+            key: (int(value) if isinstance(value, bool) else value)
+            for key, value in params.items()
+        }
+        signed["wts"] = int(time.time())
+        query = urllib.parse.urlencode(sorted(signed.items()))
+        signed["w_rid"] = hashlib.md5(
+            (query + mixin_key).encode("utf-8")
+        ).hexdigest()
+        return signed
+
+    def _build_player_params(self, bvid: str, cid: int) -> Dict[str, Any]:
+        """构造获取播放器信息（含字幕列表）的请求参数"""
+        return {
+            "bvid": bvid,
+            "cid": cid,
+            "web_location": 1315873,
+            "isGaiaAvoided": 0,
+            "dm_img_list": "[]",
+            "dm_img_str": "".join(random.sample(DM_RAND_CHARS, 2)),
+            "dm_cover_img_str": "".join(random.sample(DM_RAND_CHARS, 2)),
+            "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+        }
+
+    async def _get_video_info(
+        self, session: aiohttp.ClientSession, bvid: str
+    ) -> dict:
+        """获取视频基础信息（标题、CID 等）"""
+        payload = await self._request_json(
+            session, BILI_API_VIEW, params={"bvid": bvid}
+        )
+        code = payload.get("code")
+        if code != 0:
+            message = payload.get("message") or code
+            raise BiliApiError(f"获取视频信息失败：{message}")
+        return payload.get("data") or {}
+
+    async def _get_subtitles(
+        self, session: aiohttp.ClientSession, bvid: str, cid: int
+    ) -> List[dict]:
+        """获取视频字幕元数据列表"""
+        mixin_key = await self._get_wbi_mixin_key(session)
+        params = self._encode_wbi(
+            self._build_player_params(bvid, cid), mixin_key
+        )
+        payload = await self._request_json(
+            session, BILI_API_PLAYER, params=params
+        )
+        code = payload.get("code")
+        if code in (-101, -111):
+            raise BiliApiError(
+                "B 站登录凭证无效或已过期（SESSDATA），请重新登录后更新 Cookie。"
+            )
+        if code in (-352, -412, -4120001):
+            raise BiliApiError("B 站触发风控校验，请稍后重试。")
+        if code != 0:
+            message = payload.get("message") or code
+            raise BiliApiError(f"获取字幕信息失败：{message}")
+        subtitle = (payload.get("data") or {}).get("subtitle") or {}
+        return subtitle.get("subtitles") or []
+
+    async def _download_subtitle(
+        self, session: aiohttp.ClientSession, subtitle_url: str
+    ) -> dict:
+        """下载并解析字幕 JSON 内容"""
+        if subtitle_url.startswith("//"):
+            subtitle_url = "https:" + subtitle_url
+        elif not subtitle_url.startswith("http"):
+            subtitle_url = "https://" + subtitle_url
+        return await self._request_json(session, subtitle_url)
+
+    @staticmethod
+    def _pick_subtitle(subtitles: List[dict]) -> dict:
+        """优先选择中文字幕，找不到时回退到第一条字幕"""
+        preferred = ("zh-CN", "zh-Hans", "zh", "ai-zh")
+        for lan in preferred:
+            for sub in subtitles:
+                if sub.get("lan") == lan:
+                    return sub
+        for sub in subtitles:
+            if (sub.get("lan") or "").startswith("zh"):
+                return sub
+        return subtitles[0]
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
         # 1. 防御性检查
@@ -107,63 +305,44 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
         if bvid == "error":
             return "解析b23.tv短链失败，请检查链接是否正确"
 
+        if not self.sessdata:
+            return "插件未配置 B 站 SESSDATA，无法获取字幕，请先在插件配置中填写登录 Cookie。"
+
         logger.info(f"开始解析视频：{bvid}")
 
-        # 3. 初始化凭证
-        credential = Credential(sessdata=self.sessdata, bili_jct=self.bili_jct)
-        v = video.Video(bvid, credential=credential)
-
         try:
-            # 4. 获取视频基础信息
-            # 这一步可能抛出网络异常或视频不存在的 API 异常
-            info = await v.get_info()
-            title = info.get("title", "未知标题")
-
-            # 5. 获取 CID
-            cid = await v.get_cid(0)
-
-            # 6. 获取字幕元数据
-            subtitle_info = await v.get_subtitle(cid)
-
-            # 业务逻辑检查：是否有字幕数据
-            if not subtitle_info or not subtitle_info.get("subtitles"):
-                return f"视频《{title}》暂无可用字幕，无法生成总结。"
-
-            # 优先寻找中文字幕 (zh-CN, zh-Hans)
-            target_subtitle = None
-            for sub in subtitle_info["subtitles"]:
-                if sub.get("lan", "").startswith("zh"):
-                    target_subtitle = sub
-                    break
-
-            # 兜底：取第一个
-            if not target_subtitle:
-                target_subtitle = subtitle_info["subtitles"][0]
-
-            subtitle_url = target_subtitle.get("subtitle_url", "")
-            if not subtitle_url:
-                return "错误：字幕元数据中缺失 URL。"
-
-            # 7. 下载字幕内容
-            if not subtitle_url.startswith("http"):
-                subtitle_url = "https:" + subtitle_url
-
-            # 日志脱敏：去除 URL 参数，防止泄露签名
-            log_url = subtitle_url.split("?")[0]
-            logger.info(f"正在获取视频《{title}》字幕: {log_url}")
-
-            subtitle_text = ""
             timeout = aiohttp.ClientTimeout(total=15)
 
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(subtitle_url) as resp:
-                    if resp.status != 200:
-                        return f"下载字幕文件失败，HTTP 状态码: {resp.status}"
+                # 3. 获取视频基础信息
+                info = await self._get_video_info(session, bvid)
+                title = info.get("title") or "未知标题"
 
-                    # 使用 aiohttp 直接解析 json，避免手动 import json
-                    subtitle_json = await resp.json()
+                # 4. 获取 CID
+                cid = info.get("cid")
+                if not cid:
+                    pages = info.get("pages") or []
+                    cid = pages[0].get("cid") if pages else None
+                if not cid:
+                    return f"视频《{title}》获取 CID 失败。"
 
-            # 8. 解析与截断
+                # 5. 获取字幕元数据
+                subtitles = await self._get_subtitles(session, bvid, cid)
+                if not subtitles:
+                    return f"视频《{title}》暂无可用字幕，无法生成总结。"
+
+                target_subtitle = self._pick_subtitle(subtitles)
+                subtitle_url = target_subtitle.get("subtitle_url", "")
+                if not subtitle_url:
+                    return "错误：字幕元数据中缺失 URL。"
+
+                # 6. 下载字幕内容
+                log_url = subtitle_url.split("?")[0]
+                logger.info(f"正在获取视频《{title}》字幕: {log_url}")
+
+                subtitle_json = await self._download_subtitle(session, subtitle_url)
+
+            # 7. 解析与截断
             body = subtitle_json.get("body", [])
             raw_text = "\n".join([item.get("content", "") for item in body])
 
@@ -179,7 +358,7 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
             if not subtitle_text:
                 return f"视频《{title}》字幕内容解析为空。"
 
-            # 9. 调用 LLM
+            # 8. 调用 LLM
             prompt = (
                 f"视频标题：《{title}》\n"
                 f"字幕内容：\n{subtitle_text}\n\n"
@@ -193,6 +372,9 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
 
             return ai_resp
 
+        except BiliApiError as e:
+            logger.warning(f"获取视频 {bvid} 字幕失败：{e}")
+            return str(e)
         except aiohttp.ClientError as e:
             logger.error(f"网络请求异常: {e}")
             return "网络请求异常，请稍后重试。"
@@ -200,7 +382,7 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
             logger.error(f"数据解析异常，结构可能发生变更: {e}")
             return "解析字幕数据时发生错误，可能是 API 结构变更。"
         except Exception as e:
-            # 捕获 bilibili_api 抛出的其他异常或未知异常
+            # 捕获其他异常或未知异常
             # 建议在日志中打印完整堆栈
             logger.exception(f"处理 BVID {bvid} 时发生未知错误")
             return f"处理视频时发生内部错误: {str(e)}"
@@ -210,7 +392,7 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
     "astrbot_plugin_biliread",
     "SodaCode & CodeBuddy & GLM-5",
     "告别机械式的视频大纲复制，让你的 AstrBot 拥有真正“看懂” B 站视频的能力。",
-    "1.1.2",
+    "1.2.1",
 )
 class BiliRead(Star):
     def __init__(self, context: Context, config: AstrBotConfig):

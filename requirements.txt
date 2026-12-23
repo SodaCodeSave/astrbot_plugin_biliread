@@ -1,1 +1,1 @@
-bilibili-api-python
+aiohttp

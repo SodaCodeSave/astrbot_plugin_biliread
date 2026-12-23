@@ -1,6 +1,9 @@
 import re
 import json
 import time
+import asyncio
+import os
+import tempfile
 import random
 import hashlib
 import urllib.parse
@@ -8,6 +11,7 @@ import aiohttp
 from typing import Optional, Dict, Any, List, Tuple
 
 from astrbot.api.event import filter, AstrMessageEvent
+from astrbot.api.message_components import Image, Plain
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 from astrbot.core.agent.run_context import ContextWrapper
@@ -35,6 +39,15 @@ BILI_REFERER = "https://www.bilibili.com/"
 BILI_API_VIEW = "https://api.bilibili.com/x/web-interface/view"
 BILI_API_NAV = "https://api.bilibili.com/x/web-interface/nav"
 BILI_API_PLAYER = "https://api.bilibili.com/x/player/wbi/v2"
+BILI_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
+BILI_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+
+QR_POLL_INTERVAL = 2
+QR_LOGIN_TIMEOUT = 150
+QR_STATE_NOT_SCANNED = 86101
+QR_STATE_SCANNED = 86090
+QR_STATE_EXPIRED = 86038
+QR_STATE_SUCCESS = 0
 
 # WBI 签名使用的字符重排顺序
 WBI_KEY_ORDER = [
@@ -186,6 +199,81 @@ def extract_bili_target(event) -> str:
                 return target
     message_str = getattr(event, "message_str", "") or ""
     return _find_bili_target(message_str)
+
+
+def _extract_query_cookies(url: str) -> Dict[str, str]:
+    """从登录成功跳转链接中提取 Cookie 原始值（保留百分号编码）"""
+    result: Dict[str, str] = {}
+    query = urllib.parse.urlparse(url).query
+    for part in query.split("&"):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key = urllib.parse.unquote(key)
+        if key in ("SESSDATA", "bili_jct", "DedeUserID", "buvid3", "buvid4"):
+            result[key] = value
+    return result
+
+
+def _extract_set_cookie_cookies(headers: List[str]) -> Dict[str, str]:
+    """从 Set-Cookie 响应头中提取登录 Cookie"""
+    result: Dict[str, str] = {}
+    for header in headers:
+        first = header.split(";", 1)[0]
+        if "=" not in first:
+            continue
+        key, value = first.split("=", 1)
+        key = key.strip()
+        if key in ("SESSDATA", "bili_jct", "DedeUserID", "buvid3", "buvid4"):
+            result[key] = value.strip()
+    return result
+
+
+def _build_qr_image(url: str, path: str) -> None:
+    """把登录链接渲染成二维码图片"""
+    import qrcode
+
+    qr = qrcode.QRCode(
+        version=1,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=10,
+        border=2,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="#fb7299", back_color="white")
+    image.save(path)
+
+
+async def _passport_request_json(
+    session: aiohttp.ClientSession, url: str, params: Optional[dict] = None
+) -> Tuple[dict, List[str]]:
+    """请求 B 站登录相关接口，返回 JSON 数据和 Set-Cookie 响应头"""
+    headers = {
+        "User-Agent": BILI_USER_AGENT,
+        "Referer": BILI_REFERER,
+        "Origin": "https://www.bilibili.com",
+        "Accept": "application/json, text/plain, */*",
+    }
+    async with session.get(url, params=params, headers=headers) as resp:
+        text = await resp.text(errors="ignore")
+        try:
+            set_cookies = list(resp.headers.getall("Set-Cookie", []))
+        except AttributeError:
+            raw_cookie = resp.headers.get("Set-Cookie")
+            set_cookies = [raw_cookie] if raw_cookie else []
+        if resp.status == 412:
+            raise BiliApiError("B 站触发风控验证（HTTP 412），请稍后重试。")
+        if resp.status != 200:
+            raise BiliApiError(f"B 站登录接口请求失败，HTTP 状态码: {resp.status}")
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            raise BiliApiError("B 站登录接口返回内容无法解析，可能触发了风控验证。")
+    if payload.get("code") != 0:
+        message = payload.get("message") or payload.get("code")
+        raise BiliApiError(f"B 站登录接口返回错误：{message}")
+    return payload.get("data") or {}, set_cookies
 
 
 @dataclass(config=dict(arbitrary_types_allowed=True))
@@ -482,11 +570,12 @@ class BilibiliTool(FunctionTool[AstrAgentContext]):
     "astrbot_plugin_biliread",
     "SodaCode & CodeBuddy & GLM-5",
     "告别机械式的视频大纲复制，让你的 AstrBot 拥有真正“看懂” B 站视频的能力。",
-    "1.2.2",
+    "1.2.3",
 )
 class BiliRead(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
+        self.config = config
 
         # 1. 安全的配置读取
         # 兼容 config 是字典或 Pydantic 对象的情况
@@ -540,6 +629,177 @@ class BiliRead(Star):
 
     async def initialize(self):
         pass
+
+    async def _generate_login_qr(self, session: aiohttp.ClientSession) -> Tuple[str, str]:
+        """生成扫码登录二维码，返回 (登录链接, qrcode_key)"""
+        data, _ = await _passport_request_json(session, BILI_QR_GENERATE)
+        url = str(data.get("url") or "")
+        qrcode_key = str(data.get("qrcode_key") or "")
+        if not url or not qrcode_key:
+            raise BiliApiError("生成二维码失败：响应缺少 url 或 qrcode_key。")
+        return url, qrcode_key
+
+    async def _poll_login_qr(
+        self, session: aiohttp.ClientSession, qrcode_key: str
+    ) -> Tuple[int, str, Dict[str, str]]:
+        """查询扫码状态，成功时返回登录 Cookie 字典"""
+        data, set_cookies = await _passport_request_json(
+            session, BILI_QR_POLL, params={"qrcode_key": qrcode_key}
+        )
+        state = int(data.get("code", -1))
+        message = str(data.get("message") or "")
+        if state != QR_STATE_SUCCESS:
+            return state, message, {}
+
+        credentials = _extract_query_cookies(str(data.get("url") or ""))
+        for key, value in _extract_set_cookie_cookies(set_cookies).items():
+            credentials.setdefault(key, value)
+        return state, message, credentials
+
+    def _apply_credentials(self, sessdata: str, bili_jct: str) -> None:
+        """更新运行时工具和插件配置中的登录 Cookie"""
+        self.tool.sessdata = sessdata
+        self.tool.bili_jct = bili_jct
+        if isinstance(self.config, dict):
+            cookie_config = self.config.get("bilibili_cookie")
+            if not isinstance(cookie_config, dict):
+                cookie_config = {}
+                self.config["bilibili_cookie"] = cookie_config
+            cookie_config["sessdata"] = sessdata
+            cookie_config["id"] = bili_jct
+            if "bili_jct" in cookie_config:
+                cookie_config["bili_jct"] = bili_jct
+
+    async def _persist_config(self) -> bool:
+        """把更新后的插件配置写入磁盘，返回是否保存成功"""
+        save_async = getattr(self.config, "save_config_async", None)
+        if callable(save_async):
+            await save_async()
+            return True
+        save_sync = getattr(self.config, "save_config", None)
+        if callable(save_sync):
+            save_sync()
+            return True
+        logger.warning("BiliRead: 当前配置对象不支持保存，扫码登录结果未能持久化。")
+        return False
+
+    @filter.command("bili_login")
+    async def bili_login(self, event: AstrMessageEvent):
+        """管理员通过 /bili_login 扫码登录并保存 Cookie"""
+        if not event.is_admin():
+            yield event.plain_result("仅管理员可以执行 B 站扫码登录。")
+            event.stop_event()
+            return
+
+        try:
+            import qrcode  # noqa: F401
+        except ImportError:
+            yield event.plain_result("缺少 qrcode 依赖，请重新安装插件依赖后重试。")
+            event.stop_event()
+            return
+
+        timeout = aiohttp.ClientTimeout(total=15)
+        image_path = ""
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                try:
+                    qr_url, qr_key = await self._generate_login_qr(session)
+                except BiliApiError as e:
+                    yield event.plain_result(f"生成登录二维码失败：{e}")
+                    event.stop_event()
+                    return
+                except aiohttp.ClientError as e:
+                    logger.error(f"生成二维码网络请求失败：{e}")
+                    yield event.plain_result("生成登录二维码失败：网络请求异常，请稍后重试。")
+                    event.stop_event()
+                    return
+
+                image_path = tempfile.mktemp(prefix="bili_login_", suffix=".png")
+                try:
+                    _build_qr_image(qr_url, image_path)
+                except Exception as e:
+                    logger.error(f"生成二维码图片失败：{e}")
+                    yield event.plain_result("生成二维码图片失败，请检查 qrcode 依赖是否安装完整。")
+                    event.stop_event()
+                    return
+
+                yield event.chain_result(
+                    [
+                        Image.fromFileSystem(image_path),
+                        Plain(
+                            f"请使用 B 站手机客户端扫描二维码并确认登录（{QR_LOGIN_TIMEOUT} 秒内有效）。"
+                        ),
+                    ]
+                )
+
+                deadline = time.monotonic() + QR_LOGIN_TIMEOUT
+                scanned_notified = False
+                error_count = 0
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(QR_POLL_INTERVAL)
+                    try:
+                        state, message, credentials = await self._poll_login_qr(
+                            session, qr_key
+                        )
+                        error_count = 0
+                    except aiohttp.ClientError as e:
+                        error_count += 1
+                        logger.warning(f"查询扫码状态网络异常：{e}")
+                        if error_count >= 3:
+                            yield event.plain_result(
+                                "查询登录状态失败，请检查网络后重新发送 /bili_login。"
+                            )
+                            event.stop_event()
+                            return
+                        continue
+                    except BiliApiError as e:
+                        yield event.plain_result(f"查询登录状态失败：{e}")
+                        event.stop_event()
+                        return
+
+                    if state == QR_STATE_SUCCESS:
+                        sessdata = credentials.get("SESSDATA", "")
+                        bili_jct = credentials.get("bili_jct", "")
+                        if not sessdata or not bili_jct:
+                            yield event.plain_result(
+                                "扫码已确认，但未获取到完整 Cookie，请重新发送 /bili_login。"
+                            )
+                            event.stop_event()
+                            return
+                        self._apply_credentials(sessdata, bili_jct)
+                        saved = await self._persist_config()
+                        if saved:
+                            yield event.plain_result(
+                                "B 站登录成功，Cookie 已保存到插件配置并立即生效。"
+                            )
+                        else:
+                            yield event.plain_result(
+                                "B 站登录成功，Cookie 已在本次运行中生效，但配置未能自动保存，请手动填写到插件配置中。"
+                            )
+                        event.stop_event()
+                        return
+
+                    if state == QR_STATE_EXPIRED:
+                        yield event.plain_result(
+                            "二维码已过期，请重新发送 /bili_login 生成新的二维码。"
+                        )
+                        event.stop_event()
+                        return
+
+                    if state == QR_STATE_SCANNED and not scanned_notified:
+                        scanned_notified = True
+                        yield event.plain_result("已扫描二维码，请在手机上确认登录。")
+
+                yield event.plain_result(
+                    "等待扫码超时，请重新发送 /bili_login 生成新的二维码。"
+                )
+                event.stop_event()
+        finally:
+            if image_path and os.path.exists(image_path):
+                try:
+                    os.remove(image_path)
+                except OSError:
+                    pass
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_bilibili_message(self, event: AstrMessageEvent):
